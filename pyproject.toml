@@ -4,11 +4,34 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "specgate"
-version = "0.1.0"
-description = "Spec→Eval harness: derive acceptance evals from tickets, freeze, run, grade."
+version = "0.2.0"
+description = "Turn a spec into a frozen acceptance harness enforced via Claude Code Stop hook."
 readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "Prabhay", email = "coolprabhay90@gmail.com" }
+]
+keywords = [
+  "claude", "claude-code", "ai", "agents", "testing",
+  "acceptance-criteria", "tdd", "spec", "hooks"
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Testing",
+  "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/prabhay759/specgate"
+Repository = "https://github.com/prabhay759/specgate"
+"Bug Tracker" = "https://github.com/prabhay759/specgate/issues"
 
 [project.scripts]
 specgate = "specgate.cli:main"
@@ -19,3 +42,4 @@ include = ["specgate*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+norecursedirs = ["tests/fixtures", ".specgate", "harness", "__pycache__"]

@@ -1,20 +1,36 @@
-"""Runtime configuration loaded from environment variables."""
+"""Configuration: defaults, env-var overrides, directory resolution."""
+from __future__ import annotations
+
 import os
+from pathlib import Path
+from typing import Optional
 
-# Model for ticket→criteria derivation (frontier model)
-DERIVE_MODEL = os.environ.get("SPECGATE_DERIVE_MODEL", "claude-opus-4-8")
+SPECGATE_DIR_NAME = ".specgate"
+CLAUDE_SETTINGS_REL = Path(".claude") / "settings.json"
 
-# Model for rubric judging (cheaper, faster)
-JUDGE_MODEL = os.environ.get("SPECGATE_JUDGE_MODEL", "claude-haiku-4-5-20251001")
+# Gate behaviour (env-overridable)
+ESCALATION_THRESHOLD: int = int(os.environ.get("SPECGATE_ESCALATION", "5"))
+HARNESS_TIMEOUT: int = int(os.environ.get("SPECGATE_TIMEOUT", "120"))
 
-ANTHROPIC_API_BASE = os.environ.get("ANTHROPIC_API_BASE", "https://api.anthropic.com")
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-ANTHROPIC_API_VERSION = "2023-06-01"
+# Generation
+BACKEND_TIMEOUT: int = int(os.environ.get("SPECGATE_BACKEND_TIMEOUT", "120"))
 
-DEFAULT_CORPUS_PATH = os.environ.get("SPECGATE_CORPUS", "corpus.jsonl")
 
-LLM_MAX_RETRIES = 3
-LLM_TIMEOUT = 120  # seconds
+def find_specgate_dir(start: Optional[Path] = None) -> Optional[Path]:
+    """Walk up from start to find the nearest .specgate/ directory."""
+    root = Path(start or Path.cwd())
+    for candidate in [root, *root.parents]:
+        d = candidate / SPECGATE_DIR_NAME
+        if d.is_dir():
+            return d
+    return None
 
-RUBRIC_DEFAULT_SCALE = 5
-RUBRIC_DEFAULT_THRESHOLD = 3
+
+def require_specgate_dir(start: Optional[Path] = None) -> Path:
+    d = find_specgate_dir(start)
+    if d is None:
+        raise SystemExit(
+            "error: .specgate/ not found in this directory or any parent.\n"
+            "Run `specgate init` to set up this repo."
+        )
+    return d
