@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "specgate"
-version = "0.1.0"
-description = "Spec→Eval harness: derive acceptance evals from tickets, freeze, run, grade."
+version = "0.2.0"
+description = "Turn a spec into a frozen acceptance harness enforced via Claude Code Stop hook."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
@@ -19,3 +19,4 @@ include = ["specgate*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+norecursedirs = ["tests/fixtures", ".specgate", "harness", "__pycache__"]

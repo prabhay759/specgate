@@ -1,4 +1,4 @@
-"""specgate CLI — argparse subcommands, each delegating to a module."""
+"""specgate CLI — argparse subcommand dispatch."""
 from __future__ import annotations
 
 import argparse
@@ -7,184 +7,245 @@ import sys
 from pathlib import Path
 
 
-def _cmd_derive(args: argparse.Namespace) -> None:
-    from . import derive as derive_mod
+# ──────────────────────────────────────────────────────────────────────────────
+# Subcommand implementations
+# ──────────────────────────────────────────────────────────────────────────────
 
-    if args.file:
-        ticket_text = Path(args.file).read_text()
-    elif args.text:
-        ticket_text = args.text
-    elif args.ticket and args.ticket != "-":
-        p = Path(args.ticket)
-        if p.exists():
-            ticket_text = p.read_text()
-        else:
-            ticket_text = args.ticket
-    else:
-        print("Reading ticket from stdin… (Ctrl-D to finish)", file=sys.stderr)
-        ticket_text = sys.stdin.read()
+def _cmd_init(args: argparse.Namespace) -> None:
+    from .config import CLAUDE_SETTINGS_REL
 
-    if not ticket_text.strip():
-        sys.exit("error: ticket text is empty")
+    target = Path(args.target_dir).resolve()
+    specgate_dir = target / ".specgate"
+    harness_dir = specgate_dir / "harness"
+    harness_dir.mkdir(parents=True, exist_ok=True)
 
-    ticket_ref = args.ref or "unnamed"
-    out_dir = Path(args.out_dir)
+    # Write a placeholder state.json if not present
+    state_path = specgate_dir / "state.json"
+    if not state_path.exists():
+        state_path.write_text(json.dumps({"block_count": 0, "last_result": None, "last_run": None}, indent=2))
 
-    print(f"Deriving criteria for '{ticket_ref}'…", file=sys.stderr)
-    spec = derive_mod.derive(ticket_text, ticket_ref=ticket_ref, model=args.model)
-    json_path, md_path = derive_mod.write_outputs(spec, out_dir)
+    # Merge Stop hook into .claude/settings.json (never clobber existing hooks)
+    settings_path = target / CLAUDE_SETTINGS_REL
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    _merge_hook(settings_path)
 
-    n = len(spec.criteria)
-    kinds = {c.kind for c in spec.criteria}
     print(
-        f"Derived {n} criteria ({', '.join(sorted(kinds))}).\n"
-        f"  JSON: {json_path}\n"
-        f"  Markdown: {md_path}\n\n"
-        f"Review criteria.md, then run:\n"
-        f"  specgate compile {json_path}"
+        f"Initialized .specgate/ in {target}\n"
+        f"Stop hook added to {settings_path}\n\n"
+        f"Next step:\n"
+        f"  specgate generate <spec.md>"
     )
 
 
-def _cmd_compile(args: argparse.Namespace) -> None:
-    from . import compile as compile_mod
-    from .models import EvalSpec
+def _cmd_generate(args: argparse.Namespace) -> None:
+    from .config import require_specgate_dir
+    from .generation.backend import run_claude
+    from .generation.extract import extract_criteria
+    from .generation.emit import emit_check
+    from .manifest import save
 
-    criteria_file = Path(args.criteria_json)
-    if not criteria_file.exists():
-        sys.exit(f"error: {criteria_file} not found")
+    spec_path = Path(args.spec_file)
+    if not spec_path.exists():
+        sys.exit(f"error: spec file not found: {spec_path}")
 
-    raw = json.loads(criteria_file.read_text())
-    spec = EvalSpec.from_dict(raw)
-    eval_dir = Path(args.eval_dir)
+    spec_text = spec_path.read_text()
+    specgate_dir = require_specgate_dir()
+    harness_dir = specgate_dir / "harness"
+    harness_dir.mkdir(exist_ok=True)
 
-    print(f"Compiling {len(spec.criteria)} criteria → {eval_dir}/", file=sys.stderr)
-    compile_mod.compile_eval(spec, eval_dir)
+    print(f"Extracting criteria from {spec_path}…")
+    criteria = extract_criteria(spec_text)
+    print(f"Found {len(criteria)} criteria. Generating checks…")
 
-    det = sum(1 for c in spec.criteria if c.kind == "deterministic")
-    rub = sum(1 for c in spec.criteria if c.kind == "rubric")
-    unt = sum(1 for c in spec.criteria if c.kind == "untestable")
+    generated_criteria = []
+    for c in criteria:
+        check_file = emit_check(c, harness_dir, spec_context=spec_text)
+        check_path = f"harness/{check_file.name}::{c['check_name']}"
+        entry = {"id": c["id"], "text": c["text"], "check": check_path}
+        generated_criteria.append(entry)
+        print(f"  {c['id']}: {c['text']}")
+        print(f"         → {check_file.relative_to(specgate_dir.parent)}")
+
+    from datetime import datetime, timezone
+    manifest = {
+        "spec_path": str(spec_path),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "approved": False,
+        "harness_sha256": None,
+        "criteria": generated_criteria,
+    }
+    save(specgate_dir / "manifest.json", manifest)
     print(
-        f"Compiled: {det} deterministic, {rub} rubric, {unt} untestable.\n"
-        f"Review eval/ (especially tests/), then run:\n"
-        f"  specgate freeze {eval_dir}"
+        f"\nGenerated {len(criteria)} check(s) in .specgate/harness/\n"
+        f"manifest.json written with approved=false\n\n"
+        f"Review the criteria above and the generated checks, then run:\n"
+        f"  specgate freeze"
     )
 
 
 def _cmd_freeze(args: argparse.Namespace) -> None:
-    from . import freeze as freeze_mod
+    from .config import require_specgate_dir
+    from .integrity import compute
+    from .manifest import load, save
+    from datetime import datetime, timezone
 
-    eval_dir = Path(args.eval_dir)
-    print(f"Freezing {eval_dir}/…", file=sys.stderr)
-    lock_path = freeze_mod.freeze(eval_dir)
+    specgate_dir = require_specgate_dir()
+    harness_dir = specgate_dir / "harness"
+
+    if not harness_dir.exists() or not any(harness_dir.iterdir()):
+        sys.exit("error: .specgate/harness/ is empty. Run `specgate generate` first.")
+
+    manifest = load(specgate_dir / "manifest.json")
+
+    harness_hash = compute(harness_dir)
+    manifest["harness_sha256"] = harness_hash
+    manifest["approved"] = True
+    manifest["frozen_at"] = datetime.now(timezone.utc).isoformat()
+    save(specgate_dir / "manifest.json", manifest)
+
     print(
-        f"Frozen. eval.lock written to {lock_path}\n"
-        f"eval/ is now read-only.\n\n"
-        f"Run the eval with:\n"
-        f"  specgate run {lock_path} --target <repo-path>"
+        f"Harness frozen.\n"
+        f"  SHA-256: {harness_hash[:16]}…\n"
+        f"  approved: true\n\n"
+        f"The Stop hook will now enforce these criteria on every agent turn-end.\n"
+        f"Run `specgate check` to verify manually."
     )
 
 
-def _cmd_run(args: argparse.Namespace) -> None:
-    from . import run as run_mod
-    from . import report as report_mod
-    from .freeze import load_lock
+def _cmd_check(args: argparse.Namespace) -> None:
+    from .config import require_specgate_dir
+    from .gate import run_check
 
-    lock_path = Path(args.lock)
-    target = Path(args.target)
-    if not target.exists():
-        sys.exit(f"error: target directory '{target}' not found")
+    specgate_dir = require_specgate_dir()
+    result = run_check(specgate_dir)
 
-    out_path = Path(args.output)
-    print(f"Running eval against {target}…", file=sys.stderr)
-    report = run_mod.run_eval(lock_path, target, judge_model=args.judge_model)
-    report_mod.print_and_exit(report, out_path)
-    # print_and_exit calls sys.exit — unreachable
+    print(f"specgate check — {specgate_dir.parent.name}/.specgate/")
+    if result.statuses:
+        for cs in result.statuses:
+            mark = "✓" if cs.passed else "✗"
+            print(f"  {mark} {cs.id}: {cs.text}")
+            if not cs.passed and cs.detail:
+                for line in cs.detail.splitlines()[:6]:
+                    print(f"         {line}")
+    else:
+        print("  (no criteria run)")
+
+    print()
+    if result.all_pass:
+        print("PASS — all criteria satisfied.")
+        sys.exit(0)
+    else:
+        print(f"FAIL — {sum(1 for s in result.statuses if not s.passed)} criterion/criteria not satisfied.")
+        if result.block_count:
+            print(f"Block count: {result.block_count}")
+        sys.exit(1)
 
 
-def _cmd_emit(args: argparse.Namespace) -> None:
-    from . import corpus as corpus_mod
-    from .models import Report
-    from .freeze import load_lock
+def _cmd_status(args: argparse.Namespace) -> None:
+    from .config import require_specgate_dir
+    from .integrity import compute
+    from .manifest import load, load_state
 
-    report_file = Path(args.report_json)
-    if not report_file.exists():
-        sys.exit(f"error: {report_file} not found")
-    report = Report.from_dict(json.loads(report_file.read_text()))
+    specgate_dir = require_specgate_dir()
+    manifest = load(specgate_dir / "manifest.json")
+    state = load_state(specgate_dir / "state.json")
 
-    lock_path = Path(args.lock) if args.lock else None
-    ticket_ref = args.ref or "unnamed"
-    model = args.model or "unknown"
+    harness_dir = specgate_dir / "harness"
+    current_hash = compute(harness_dir) if harness_dir.exists() else "(harness missing)"
+    stored_hash = manifest.get("harness_sha256") or "(not frozen)"
+    hash_ok = current_hash == stored_hash
 
-    if lock_path:
-        lock_data = load_lock(lock_path)
-        ticket_ref = lock_data.get("ticket_ref", ticket_ref)
+    print(f"specgate status")
+    print(f"  Spec:        {manifest.get('spec_path', '?')}")
+    print(f"  Generated:   {manifest.get('generated_at', '?')}")
+    print(f"  Approved:    {'yes' if manifest.get('approved') else 'NO — run specgate freeze'}")
+    print(f"  Hash stored: {stored_hash[:16]}…" if len(str(stored_hash)) > 16 else f"  Hash stored: {stored_hash}")
+    print(f"  Hash now:    {current_hash[:16]}…" if len(str(current_hash)) > 16 else f"  Hash now:    {current_hash}")
+    print(f"  Hash match:  {'YES' if hash_ok else 'NO — TAMPERED'}")
+    print(f"  Block count: {state.get('block_count', 0)}")
+    print(f"  Last result: {state.get('last_result', 'never run')}")
+    print(f"  Last run:    {state.get('last_run', 'never')}")
+    print(f"  Criteria:    {len(manifest.get('criteria', []))}")
 
-    out = corpus_mod.emit(
-        report,
-        ticket_ref=ticket_ref,
-        model=model,
-        corpus_path=Path(args.corpus) if args.corpus else None,
-    )
-    print(f"Appended record to {out}")
+    if not hash_ok and manifest.get("approved"):
+        sys.exit(1)
 
+
+def _cmd_hook(args: argparse.Namespace) -> None:
+    """Entrypoint for `specgate hook` — the Claude Code Stop hook command."""
+    from .hooks.harness_gate import main
+    main()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Settings.json helpers
+# ──────────────────────────────────────────────────────────────────────────────
+
+_HOOK_ENTRY = {"type": "command", "command": "specgate hook"}
+_HOOK_WRAPPER = {"matcher": "", "hooks": [_HOOK_ENTRY]}
+
+
+def _merge_hook(settings_path: Path) -> None:
+    """Add the specgate Stop hook if not already present. Never clobbers other hooks."""
+    try:
+        data = json.loads(settings_path.read_text()) if settings_path.exists() else {}
+    except (json.JSONDecodeError, OSError):
+        data = {}
+
+    hooks = data.setdefault("hooks", {})
+    stop_hooks = hooks.setdefault("Stop", [])
+
+    # Check if already wired
+    for entry in stop_hooks:
+        inner = entry.get("hooks", [])
+        for h in inner:
+            if h.get("command") == "specgate hook":
+                return  # already present
+
+    stop_hooks.append(_HOOK_WRAPPER)
+    settings_path.write_text(json.dumps(data, indent=2))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Parser
+# ──────────────────────────────────────────────────────────────────────────────
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="specgate",
-        description="Spec→Eval harness: derive, compile, freeze, run, emit.",
+        description=(
+            "Turn a spec into a frozen acceptance harness, "
+            "then enforce it as a Claude Code Stop hook."
+        ),
     )
     sub = parser.add_subparsers(dest="command", metavar="<command>")
     sub.required = True
 
-    # ── derive ──────────────────────────────────────────────────────────────
-    p_derive = sub.add_parser("derive", help="ticket text → criteria.json + criteria.md")
-    p_derive.add_argument("ticket", nargs="?", default="-",
-                          help="ticket file path, inline text, or '-' for stdin (default)")
-    p_derive.add_argument("--file", metavar="PATH", help="read ticket from file")
-    p_derive.add_argument("--text", metavar="TEXT", help="inline ticket text")
-    p_derive.add_argument("--ref", metavar="REF", default="unnamed",
-                          help="ticket reference/ID (default: unnamed)")
-    p_derive.add_argument("--model", metavar="MODEL",
-                          help="override derive model (default: config.DERIVE_MODEL)")
-    p_derive.add_argument("--out-dir", metavar="DIR", default=".",
-                          help="output directory for criteria files (default: .)")
-    p_derive.set_defaults(func=_cmd_derive)
+    # init
+    p = sub.add_parser("init", help="scaffold .specgate/ and wire the Stop hook")
+    p.add_argument("target_dir", nargs="?", default=".", help="repo root (default: .)")
+    p.set_defaults(func=_cmd_init)
 
-    # ── compile ─────────────────────────────────────────────────────────────
-    p_compile = sub.add_parser("compile", help="criteria.json → eval/ directory")
-    p_compile.add_argument("criteria_json", help="path to criteria.json")
-    p_compile.add_argument("--eval-dir", metavar="DIR", default="eval",
-                           help="output eval directory (default: eval)")
-    p_compile.set_defaults(func=_cmd_compile)
+    # generate
+    p = sub.add_parser("generate", help="spec.md → .specgate/harness/ + manifest.json")
+    p.add_argument("spec_file", help="path to the spec / issue / PRD file")
+    p.set_defaults(func=_cmd_generate)
 
-    # ── freeze ──────────────────────────────────────────────────────────────
-    p_freeze = sub.add_parser("freeze", help="eval/ → eval.lock (makes eval read-only)")
-    p_freeze.add_argument("eval_dir", help="path to compiled eval directory")
-    p_freeze.set_defaults(func=_cmd_freeze)
+    # freeze
+    p = sub.add_parser("freeze", help="lock the harness hash and set approved=true")
+    p.set_defaults(func=_cmd_freeze)
 
-    # ── run ─────────────────────────────────────────────────────────────────
-    p_run = sub.add_parser("run", help="eval.lock --target <repo> → report.json")
-    p_run.add_argument("lock", help="path to eval.lock")
-    p_run.add_argument("--target", metavar="REPO", required=True,
-                       help="path to the implementation repo to grade")
-    p_run.add_argument("--output", metavar="FILE", default="report.json",
-                       help="output report file (default: report.json)")
-    p_run.add_argument("--judge-model", metavar="MODEL",
-                       help="override rubric judge model (default: config.JUDGE_MODEL)")
-    p_run.set_defaults(func=_cmd_run)
+    # check
+    p = sub.add_parser("check", help="run the gate locally and print pass/fail")
+    p.set_defaults(func=_cmd_check)
 
-    # ── emit ─────────────────────────────────────────────────────────────────
-    p_emit = sub.add_parser("emit", help="report.json → corpus.jsonl (SkillOpt flywheel)")
-    p_emit.add_argument("report_json", help="path to report.json")
-    p_emit.add_argument("--lock", metavar="FILE",
-                        help="path to eval.lock (for ticket_ref)")
-    p_emit.add_argument("--ref", metavar="REF", default="unnamed",
-                        help="ticket reference (used if --lock not provided)")
-    p_emit.add_argument("--model", metavar="MODEL", default="unknown",
-                        help="model name to record in corpus")
-    p_emit.add_argument("--corpus", metavar="FILE",
-                        help="corpus file path (default: corpus.jsonl)")
-    p_emit.set_defaults(func=_cmd_emit)
+    # status
+    p = sub.add_parser("status", help="show harness state, approval, block count")
+    p.set_defaults(func=_cmd_status)
+
+    # hook (internal — invoked by Claude Code Stop hook)
+    p = sub.add_parser("hook", help=argparse.SUPPRESS)
+    p.set_defaults(func=_cmd_hook)
 
     return parser
 
